@@ -367,6 +367,125 @@ class TestTabGenerate(_TempDb):
         self.assertEqual(self.tab.cmb_month.currentIndex(), before)
 
 
+class TestSpringStop(_TempDb):
+    """春節停止輪番的勾選框：何時跳視窗、何時依月表帶出日期。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tab = TabGenerate(self.db, today=TODAY)
+        self.addCleanup(self.tab.deleteLater)
+
+    def stop_of(self, year, month):
+        with opened(self.db) as conn:
+            return plan.stop_days_of(plan.load_snapshot(conn, year, month))
+
+    def tick(self, text="30-31", ok=True):
+        with mock.patch.object(tab_generate, "askText", return_value=(text, ok)) as ask:
+            self.tab.chk_stop.setChecked(True)
+        return ask
+
+    def custom(self, tpl, seeds):
+        fake = mock.MagicMock(template_id=tpl, seeds=seeds)
+        fake.exec.return_value = True
+        with mock.patch.object(tab_generate, "confirmBox", return_value=True), \
+             mock.patch.object(tab_generate, "PairingDialog", return_value=fake):
+            self.tab._custom()
+
+    def test_unchecked_by_default(self):
+        self.assertFalse(self.tab.chk_stop.isChecked())
+
+    def test_tick_then_custom_saves_the_days(self):
+        self.tick()
+        self.assertIn("30–31", self.tab.chk_stop.text())
+        self.custom(*self.full_seeds())
+        self.assertEqual(self.stop_of(2026, 10), [30, 31])
+        self.assertIn("停止輪番 30–31 日", self.tab.lbl_status.text())
+
+    def test_cancelling_the_dialog_unticks(self):
+        self.tick(ok=False)
+        self.assertFalse(self.tab.chk_stop.isChecked())
+
+    def test_bad_input_asks_again(self):
+        with mock.patch.object(tab_generate, "askText",
+                               side_effect=[("40", True), ("1-2", True)]) as ask, \
+             mock.patch.object(tab_generate, "msgWarning") as warn:
+            self.tab.chk_stop.setChecked(True)
+        self.assertEqual(ask.call_count, 2)
+        warn.assert_called_once()
+        self.assertEqual(self.tab._stop_days, [1, 2])
+
+    def test_unticking_clears_the_days(self):
+        self.tick()
+        self.tab.chk_stop.setChecked(False)
+        self.custom(*self.full_seeds())
+        self.assertEqual(self.stop_of(2026, 10), [])
+
+    def test_chain_saves_the_days(self):
+        tpl, seeds = self.full_seeds()
+        with opened(self.db) as conn:
+            plan.create_plan(conn, 2026, 10, tpl, seeds)
+        self.tab.cmb_month.setCurrentIndex(10)       # 11 月
+        self.tick("1-2")
+        self.tab._chain()
+        self.assertEqual(self.stop_of(2026, 11), [1, 2])
+
+    def test_switching_to_a_stopped_month_ticks_without_asking(self):
+        tpl, seeds = self.full_seeds()
+        with opened(self.db) as conn:
+            plan.create_plan(conn, 2026, 11, tpl, seeds, stop_days=[1, 2])
+        with mock.patch.object(tab_generate, "askText") as ask:
+            self.tab.cmb_month.setCurrentIndex(10)
+        ask.assert_not_called()
+        self.assertTrue(self.tab.chk_stop.isChecked())
+        self.assertEqual(self.tab._stop_days, [1, 2])
+        self.tab.cmb_month.setCurrentIndex(9)        # 10 月沒有月表
+        self.assertFalse(self.tab.chk_stop.isChecked())
+
+    def test_overwrite_keeps_the_loaded_days(self):
+        tpl, seeds = self.full_seeds()
+        with opened(self.db) as conn:
+            plan.create_plan(conn, 2026, 11, tpl, seeds, stop_days=[1, 2])
+        self.tab.cmb_month.setCurrentIndex(10)
+        self.custom(tpl, seeds)
+        self.assertEqual(self.stop_of(2026, 11), [1, 2])
+
+    def test_startup_on_a_stopped_month_keeps_the_days(self):
+        """⚠️ 啟動時預設月份不經過「換月」，也要帶出日期，否則直接覆蓋會洗掉停輪。"""
+        tpl, seeds = self.full_seeds()
+        with opened(self.db) as conn:
+            plan.create_plan(conn, 2026, 10, tpl, seeds, stop_days=[30, 31])
+        with mock.patch.object(tab_generate, "askText") as ask:
+            tab = TabGenerate(self.db, today=TODAY)
+        self.addCleanup(tab.deleteLater)
+        ask.assert_not_called()
+        self.assertTrue(tab.chk_stop.isChecked())
+        self.tab = tab
+        self.custom(tpl, seeds)
+        self.assertEqual(self.stop_of(2026, 10), [30, 31])
+
+    def test_coming_back_to_the_tab_keeps_unsaved_days(self):
+        self.tick()
+        self.tab.hide()
+        self.tab.show()                               # showEvent → refresh
+        self.tab.hide()
+        self.assertEqual(self.tab._stop_days, [30, 31])
+        self.custom(*self.full_seeds())
+        self.assertEqual(self.stop_of(2026, 10), [30, 31])
+
+    def test_delete_unticks_and_regenerates_with_new_days(self):
+        tpl, seeds = self.full_seeds()
+        with opened(self.db) as conn:
+            plan.create_plan(conn, 2026, 10, tpl, seeds, stop_days=[30, 31])
+        self.tab.cmb_month.setCurrentIndex(10)
+        self.tab.cmb_month.setCurrentIndex(9)
+        with mock.patch.object(tab_generate, "confirmBox", return_value=True):
+            self.tab._delete()
+        self.assertFalse(self.tab.chk_stop.isChecked())
+        self.tick("1")
+        self.custom(tpl, seeds)
+        self.assertEqual(self.stop_of(2026, 10), [1])
+
+
 class TestPairingDialog(_TempDb):
     def setUp(self):
         super().setUp()

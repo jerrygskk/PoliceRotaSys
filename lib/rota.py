@@ -249,20 +249,58 @@ def month_days(year: int, month: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
+def parse_stop_days(expr: str, days: int) -> tuple[int, ...]:
+    """解析春節停止輪番的日期（``'30-31'``、``'1-2,5'``），回傳升冪日期。
+
+    沿用番號的範圍寫法；錯誤一律 raise :class:`RangeError`，訊息可直接顯示。
+    """
+    if not expr.strip():
+        raise RangeError("請輸入停止輪番的日期，例如 30-31")
+    if detect_kind(expr) != KIND_NUM:
+        raise RangeError("請輸入日期數字，例如 30-31")
+    values = sorted(int(v) for v in expand_range(expr))
+    check_stop_days(values, days)
+    return tuple(values)
+
+
+def check_stop_days(stop_days, days: int) -> None:
+    """停輪日期必須落在本月、且不重複。資料層寫入前也呼叫，畫面擋不住的在這裡擋。"""
+    if len(set(stop_days)) != len(stop_days):
+        raise RangeError("停止輪番的日期重複")
+    for day in stop_days:
+        if not 1 <= day <= days:
+            raise RangeError(f"停止輪番的日期「{day}」超出範圍（本月只有 {days} 天）")
+
+
 def rota_month(
-    group: Group, seeds: dict[str, int], year: int, month: int
-) -> dict[str, tuple[Slot, ...]]:
+    group: Group, seeds: dict[str, int], year: int, month: int,
+    stop_days=frozenset(),
+) -> dict[str, tuple[Slot | None, ...]]:
     """推算整個月。
 
-    ``seeds`` 是 ``{人員識別: 1 日的格位}``；回傳
-    ``{人員識別: (第1天, 第2天, ...)}``。
+    ``seeds`` 是 ``{人員識別: 本月第一個輪番日的格位}``；回傳
+    ``{人員識別: (第1天, 第2天, ...)}``。``stop_days`` 那幾天回 ``None``（印空白），
+    且番號暫停不推進——所以格位依「之前經過幾個輪番日」算，不是依日期。
+    固定番不套停輪。
 
     人員識別用什麼由呼叫端決定（member_id 或姓名皆可）——本模組不認識「人」，
     只認識識別字串，所以不必為了測試準備人員資料。
     """
     days = month_days(year, month)
+    if group.mode != MODE_ROTATE:
+        stop_days = frozenset()
+    stop = set(stop_days)
+    # 第 d 天對應 slot_on_day 的「第幾天」：只數沒停輪的日子
+    rota_day: list[int | None] = []
+    count = 0
+    for day in range(1, days + 1):
+        if day in stop:
+            rota_day.append(None)
+        else:
+            count += 1
+            rota_day.append(count)
     return {
-        who: tuple(slot_on_day(group, seed, day) for day in range(1, days + 1))
+        who: tuple(None if d is None else slot_on_day(group, seed, d) for d in rota_day)
         for who, seed in seeds.items()
     }
 

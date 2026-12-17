@@ -145,11 +145,12 @@ class Entry:
     """區塊裡的一欄（一位同仁）。
 
     ``slots`` 有值時由程式填滿（輪番區）；``None`` 表示整欄留白供手填。
+    ``slots`` 裡個別一天是 ``None``＝春節停止輪番，那格印空白。
     """
 
     name: str
     code: str = ""
-    slots: tuple[Slot, ...] | None = None
+    slots: tuple[Slot | None, ...] | None = None
     # 女警：姓名印紅色（維護者要求，xlsx 與 pdf 一致）。
     female: bool = False
     # 代碼放名字上方（群組設定 code_position = above）。
@@ -287,7 +288,8 @@ def _member_column(
                 f"但這個月是 {day_count} 天"
             )
         cells = tuple(
-            Cell(REST_TEXT, RED) if slot.is_rest else Cell(slot.code, BLACK)
+            Cell() if slot is None
+            else Cell(REST_TEXT, RED) if slot.is_rest else Cell(slot.code, BLACK)
             for slot in entry.slots
         )
     return Column(

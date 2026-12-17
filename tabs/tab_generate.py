@@ -20,18 +20,20 @@
 ⚠️ 年月用兩個下拉而不是日期欄：焦點停在日期欄時滾輪會靜默改掉日期（AGENTS.md §B）。
 下拉也一樣會吃滾輪，所以掛 installComboWheelGuard。
 """
+import json
 import os
 from datetime import date
 
 from PySide6.QtCore import QRegularExpression, QStandardPaths, Qt
 from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from export import pdf_writer, xlsx_writer
 from lib import plan
 from lib.db_utils import KEY_UNIT_NAME, get_setting, opened
+from lib.rota import RangeError, month_days, parse_stop_days
 from ui_utils import (
     choiceBox, confirmBox, installComboWheelGuard, msgInfo, msgWarning, reportError, runWithBusy,
     styleButton,
@@ -39,6 +41,7 @@ from ui_utils import (
 from ui_utils.card import Card, cardHint
 from ui_utils.pairing_dialog import PairingDialog, rocYear
 from ui_utils.sheet_preview import SheetPreview
+from ui_utils.text_dialog import askText
 from ui_utils.ui_common import BTN_STEP
 
 YEARS_BEFORE = 1       # 年份下拉：今年往前 1 年（補產上月跨年用）
@@ -72,6 +75,21 @@ def desktopFolder():
     return folder if folder and os.path.isdir(folder) else ""
 
 
+STOP_TEXT = "春節停止輪番"
+
+
+def stopDaysText(days):
+    """[30, 31] → '30–31'；[1, 2, 5] → '1–2、5'（連續的併成一段）。"""
+    parts, start = [], None
+    for i, d in enumerate(days):
+        if start is None:
+            start = d
+        if i + 1 == len(days) or days[i + 1] != d + 1:
+            parts.append(str(start) if start == d else f"{start}–{d}")
+            start = None
+    return "、".join(parts)
+
+
 def defaultYearMonth(today=None):
     """預設帶「下個月」：承辦人通常是月底排下個月。"""
     today = today or date.today()
@@ -83,8 +101,11 @@ class TabGenerate(QWidget):
         super().__init__(parent)
         self.db_path = db_path
         self._today = today or date.today()
+        self._stop_days = []
         self._build()
         self.refresh()
+        # ⚠️ 預設年月在連接換月訊號之前就設好了，不會觸發 _monthChanged，這裡要自己同步一次
+        self._syncStopDays()
         self.btn_custom.setFocus()      # ⚠️ 初始焦點不停在年月下拉上
 
     # ── 版面 ────────────────────────────────────────────────────
@@ -111,6 +132,8 @@ class TabGenerate(QWidget):
         self.cmb_month.setCurrentIndex(month - 1)
 
         self.lbl_status = cardHint("")
+        self.chk_stop = QCheckBox(STOP_TEXT)
+        self.chk_stop.setToolTip("停止輪番的日期，輪番群組全部空白，番號暫停不推進")
         self.btn_chain = styleButton(QPushButton("接續上月"), "normal")
         self.btn_custom = styleButton(QPushButton("自訂起始"), "primary")
         self.btn_export = styleButton(QPushButton("匯出"), "normal")
@@ -128,6 +151,8 @@ class TabGenerate(QWidget):
         h.addSpacing(12)
         h.addWidget(self.lbl_status)
         h.addStretch()
+        h.addWidget(self.chk_stop)
+        h.addSpacing(8)
         h.addWidget(self.btn_chain)
         h.addWidget(self.btn_custom)
         h.addSpacing(20)             # 左群產生、右群輸出與刪除
@@ -159,8 +184,9 @@ class TabGenerate(QWidget):
         preview_card.body.addWidget(self.preview, 1)
         root.addWidget(preview_card, 1)
 
-        self.cmb_year.currentIndexChanged.connect(self.refresh)
-        self.cmb_month.currentIndexChanged.connect(self.refresh)
+        self.cmb_year.currentIndexChanged.connect(self._monthChanged)
+        self.cmb_month.currentIndexChanged.connect(self._monthChanged)
+        self.chk_stop.toggled.connect(self._stopToggled)
         self.btn_chain.clicked.connect(self._chain)
         self.btn_custom.clicked.connect(self._custom)
         self.btn_export.clicked.connect(self._export)
@@ -177,6 +203,58 @@ class TabGenerate(QWidget):
         # 單位名稱、標題格式可能在別處改過：切回來時重畫預覽
         super().showEvent(event)
         self.refresh()
+
+    # ── 春節停止輪番 ────────────────────────────────────────────
+    def _setStopDays(self, days):
+        """改勾選框狀態與文字。⚠️ 擋住 toggled：程式自己勾上時不可跳輸入視窗。"""
+        self._stop_days = list(days)
+        self.chk_stop.blockSignals(True)
+        self.chk_stop.setChecked(bool(days))
+        self.chk_stop.blockSignals(False)
+        self.chk_stop.setText(
+            f"{STOP_TEXT}（{stopDaysText(days)} 日）" if days else STOP_TEXT)
+
+    def _syncStopDays(self):
+        """依該月月表帶出停輪日期。
+
+        ⚠️ 只在初始化、換年月、產生與刪除成功後呼叫，**不可**放進 refresh()：
+        切回分頁也會 refresh，會把承辦人剛填好、還沒產生的日期清掉。
+        帶出既有日期是為了覆蓋重產時不把停輪悄悄洗掉。
+        """
+        year, month = self.yearMonth()
+        days = []
+        try:
+            with opened(self.db_path) as conn:
+                if plan.get_plan(conn, year, month) is not None:
+                    days = plan.stop_days_of(plan.load_snapshot(conn, year, month))
+        except Exception as exc:
+            reportError("無法載入月表", exc, self)
+        self._setStopDays(days)
+
+    def _monthChanged(self, *_):
+        self.refresh()
+        self._syncStopDays()
+
+    def _stopToggled(self, checked):
+        if not checked:
+            self._setStopDays([])
+            return
+        year, month = self.yearMonth()
+        text = ""
+        while True:
+            text, ok = askText(
+                self, STOP_TEXT,
+                f"{self._label(year, month)}停止輪番的日期（例如 30-31；多段以逗號分隔）。\n"
+                "這幾天輪番群組全部空白，番號暫停不推進。",
+                text)
+            if not ok:
+                self._setStopDays([])
+                return
+            try:
+                self._setStopDays(parse_stop_days(text, month_days(year, month)))
+                return
+            except RangeError as exc:
+                msgWarning("日期有誤", str(exc), self)
 
     def refresh(self, *_):
         year, month = self.yearMonth()
@@ -195,7 +273,11 @@ class TabGenerate(QWidget):
             self.lbl_status.setText("尚未產生")
             self.preview.setSheet(None, f"{label}尚未產生月表")
         else:
-            self.lbl_status.setText(f"已產生・{row['origin']}・{row['created_at'][:10]} 建立")
+            status = f"已產生・{row['origin']}・{row['created_at'][:10]} 建立"
+            stop = plan.stop_days_of(json.loads(row["snapshot"]))
+            if stop:
+                status += f"・停止輪番 {stopDaysText(stop)} 日"
+            self.lbl_status.setText(status)
             self.preview.setSheet(sheet)
 
     def _zoomChanged(self):
@@ -254,11 +336,13 @@ class TabGenerate(QWidget):
             if not ok:
                 return
             with opened(self.db_path) as conn:
-                plan.create_chained_plan(conn, year, month, overwrite=overwrite)
+                plan.create_chained_plan(conn, year, month, overwrite=overwrite,
+                                         stop_days=self._stop_days)
         except Exception as exc:
             reportError("無法產生月表", exc, self)
             return
         self.refresh()
+        self._syncStopDays()
 
     def _custom(self):
         year, month = self.yearMonth()
@@ -271,11 +355,12 @@ class TabGenerate(QWidget):
         try:
             with opened(self.db_path) as conn:
                 plan.create_plan(conn, year, month, dlg.template_id, dlg.seeds,
-                                 overwrite=overwrite)
+                                 overwrite=overwrite, stop_days=self._stop_days)
         except Exception as exc:
             reportError("無法產生月表", exc, self)
             return
         self.refresh()
+        self._syncStopDays()
 
     # ── 刪除 ────────────────────────────────────────────────────
     def _delete(self):
@@ -297,6 +382,7 @@ class TabGenerate(QWidget):
             reportError("無法刪除", exc, self)
             return
         self.refresh()
+        self._syncStopDays()
 
     # ── 匯出 ────────────────────────────────────────────────────
     def _exportFolder(self):

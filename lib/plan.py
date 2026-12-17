@@ -28,7 +28,8 @@ from lib.layout_model import (
     parse_note,
 )
 from lib.rota import (
-    MODE_BLANK, MODE_ROTATE, Group, Slot, month_days, rota_month,
+    MODE_BLANK, MODE_ROTATE, Group, RangeError, Slot, check_stop_days, month_days,
+    rota_month,
 )
 
 ORIGIN_CHAIN = "接續上月"
@@ -77,6 +78,22 @@ def load_snapshot(conn: sqlite3.Connection, year: int, month: int) -> dict:
     if plan is None:
         raise PlanError(f"{year - 1911} 年 {month} 月還沒有月表")
     return json.loads(plan["snapshot"])
+
+
+def stop_days_of(snapshot: dict) -> list[int]:
+    """春節停止輪番的日期。⚠️ 舊快照沒有這個鍵＝沒停輪，一律走這裡讀，不要直接取鍵。"""
+    return list(snapshot.get("stop_days", []))
+
+
+def _with_stop_days(snapshot: dict, year: int, month: int, stop_days) -> dict:
+    """把這次產生時填的停輪日期寫進快照；不合法就 raise，舊月表因此不會先被刪。"""
+    days = sorted(stop_days)
+    try:
+        check_stop_days(days, month_days(year, month))
+    except RangeError as exc:
+        raise PlanError(str(exc)) from exc
+    snapshot["stop_days"] = days
+    return snapshot
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +195,7 @@ def create_plan(
     template_id: int,
     seeds: dict[int, dict[int, int]],
     overwrite: bool = False,
+    stop_days=(),
 ) -> int:
     """「自訂起始」：用一份模板加承辦人指定的起始格位建立月表。
 
@@ -186,7 +204,7 @@ def create_plan(
     if not seeds:
         raise PlanError("沒有任何配對")
     _assert_seeds_complete(conn, template_id, seeds)
-    snapshot = build_snapshot(conn, template_id, seeds)
+    snapshot = _with_stop_days(build_snapshot(conn, template_id, seeds), year, month, stop_days)
     return _insert_plan(conn, year, month, ORIGIN_CUSTOM, snapshot, overwrite)
 
 
@@ -210,14 +228,19 @@ def can_chain(conn: sqlite3.Connection, year: int, month: int) -> bool:
 
 
 def chained_snapshot(conn: sqlite3.Connection, year: int, month: int) -> dict:
-    """把上月的快照推成本月的：規則與名單原封不動，起始格位往後推一個月。"""
+    """把上月的快照推成本月的：規則與名單原封不動，起始格位往後推一個月。
+
+    推進的是上月的「輪番日」數：上月停輪那幾天番號沒動，要扣掉。
+    上月的停輪日期不帶進本月（日期數字對本月沒有意義），由呼叫端另外寫入。
+    """
     reason = chain_blocked_reason(conn, year, month)
     if reason:
         raise PlanError(reason)
 
     prev_y, prev_m = _prev_year_month(year, month)
-    days = month_days(prev_y, prev_m)
     snapshot = load_snapshot(conn, prev_y, prev_m)
+    days = month_days(prev_y, prev_m) - len(stop_days_of(snapshot))
+    snapshot["stop_days"] = []
 
     for data in snapshot["groups"]:
         if data["mode"] != MODE_ROTATE:
@@ -229,12 +252,12 @@ def chained_snapshot(conn: sqlite3.Connection, year: int, month: int) -> dict:
 
 
 def create_chained_plan(
-    conn: sqlite3.Connection, year: int, month: int, overwrite: bool = False
+    conn: sqlite3.Connection, year: int, month: int, overwrite: bool = False,
+    stop_days=(),
 ) -> int:
     """「接續上月」：番號從上月最後一天接著推，承辦人什麼都不用輸入。"""
-    return _insert_plan(
-        conn, year, month, ORIGIN_CHAIN, chained_snapshot(conn, year, month), overwrite
-    )
+    snapshot = _with_stop_days(chained_snapshot(conn, year, month), year, month, stop_days)
+    return _insert_plan(conn, year, month, ORIGIN_CHAIN, snapshot, overwrite)
 
 
 def _assert_seeds_complete(
@@ -395,6 +418,7 @@ def build_sheet_for(
     ⚠️ X 軸是人名、Y 軸是日期——一位同仁一欄。
     """
     snapshot = load_snapshot(conn, year, month)
+    stop_days = frozenset(stop_days_of(snapshot))
 
     sections: list[Section] = []
     blank_names: set[str] = set()
@@ -420,6 +444,7 @@ def build_sheet_for(
                 {str(i): m["slot_seq"] for i, m in enumerate(members)},
                 year,
                 month,
+                stop_days,
             )
             entries = tuple(
                 Entry(
